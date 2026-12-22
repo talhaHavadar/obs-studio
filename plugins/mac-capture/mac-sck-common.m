@@ -229,8 +229,28 @@ bool build_application_list(struct screen_capture *sc, obs_properties_t *props)
 
 #pragma mark - audio/video
 
+API_AVAILABLE(macos(12.5))
+static bool is_frame_held_for_exclusion(struct screen_capture *sc, CMSampleBufferRef sample_buffer)
+{
+    if (os_atomic_load_bool(&sc->exclusion_pending))
+        return true;
+
+    long resume_time = os_atomic_load_long(&sc->exclusion_resume_time);
+    if (resume_time == 0)
+        return false;
+
+    CMTime presentation_time = CMSampleBufferGetPresentationTimeStamp(sample_buffer);
+    if (!CMTIME_IS_NUMERIC(presentation_time))
+        return true;
+
+    return (long) (CMTimeGetSeconds(presentation_time) * NSEC_PER_SEC) < resume_time;
+}
+
 API_AVAILABLE(macos(12.5)) void screen_stream_video_update(struct screen_capture *sc, CMSampleBufferRef sample_buffer)
 {
+    if (is_frame_held_for_exclusion(sc, sample_buffer))
+        return;
+
     bool frame_detail_errored = false;
     float scale_factor = 1.0f;
     CGRect window_rect = {};

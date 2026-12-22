@@ -1,8 +1,10 @@
 #include "mac-sck-common.h"
 #include "window-utils.h"
+#include "mac-sck-exclusion.h"
 
 API_AVAILABLE(macos(12.5)) static void destroy_screen_stream(struct screen_capture *sc)
 {
+    [sc->exclusion_monitor lock];
     if (sc->disp && !sc->capture_failed) {
         [sc->disp stopCaptureWithCompletionHandler:^(NSError *_Nullable error) {
             if (error && error.code != SCStreamErrorAttemptToStopStreamState) {
@@ -38,6 +40,7 @@ API_AVAILABLE(macos(12.5)) static void destroy_screen_stream(struct screen_captu
         [sc->disp release];
         sc->disp = NULL;
     }
+    [sc->exclusion_monitor unlock];
 
     os_event_destroy(sc->stream_start_completed);
 }
@@ -54,6 +57,10 @@ API_AVAILABLE(macos(12.5)) static void sck_video_capture_destroy(void *data)
     destroy_screen_stream(sc);
 
     obs_leave_graphics();
+
+    [sc->exclusion_monitor invalidate];
+    [sc->exclusion_monitor release];
+    [sc->excluded_apps release];
 
     if (sc->shareable_content) {
         os_sem_wait(sc->shareable_content_available);
@@ -110,16 +117,8 @@ API_AVAILABLE(macos(12.5)) static bool init_screen_stream(struct screen_capture 
                 os_event_init(&sc->stream_start_completed, OS_EVENT_TYPE_MANUAL);
                 return true;
             }
-            if (sc->hide_obs) {
-                SCRunningApplication *obsApp = nil;
-                NSString *mainBundleIdentifier = [[NSBundle mainBundle] bundleIdentifier];
-                for (SCRunningApplication *app in sc->shareable_content.applications) {
-                    if ([app.bundleIdentifier isEqualToString:mainBundleIdentifier]) {
-                        obsApp = app;
-                        break;
-                    }
-                }
-                NSArray *exclusions = [[NSArray alloc] initWithObjects:obsApp, nil];
+            if (sc->hide_obs || sc->excluded_apps.count > 0) {
+                NSArray *exclusions = copy_application_exclusions(sc, sc->shareable_content);
                 NSArray *empty = [[NSArray alloc] init];
                 content_filter = [[SCContentFilter alloc] initWithDisplay:target_display
                                                     excludingApplications:exclusions
@@ -226,8 +225,10 @@ API_AVAILABLE(macos(12.5)) static bool init_screen_stream(struct screen_capture 
         }
     }
 
+    [sc->exclusion_monitor lock];
     sc->disp = [[SCStream alloc] initWithFilter:content_filter configuration:sc->stream_properties
                                        delegate:sc->capture_delegate];
+    [sc->exclusion_monitor unlock];
 
     [content_filter release];
 
@@ -262,12 +263,18 @@ API_AVAILABLE(macos(12.5)) static bool init_screen_stream(struct screen_capture 
             MACCAP_ERR("init_screen_stream: Failed to start capture with error %s\n",
                        [[error localizedFailureReason] cStringUsingEncoding:NSUTF8StringEncoding]);
             // Clean up disp so it isn't stopped
+            [sc->exclusion_monitor lock];
             [sc->disp release];
             sc->disp = NULL;
+            [sc->exclusion_monitor unlock];
         }
         os_event_signal(sc->stream_start_completed);
     }];
     os_event_wait(sc->stream_start_completed);
+
+    if (did_stream_start) {
+        [sc->exclusion_monitor rescanRunningApplications];
+    }
 
     return did_stream_start;
 }
@@ -283,6 +290,7 @@ API_AVAILABLE(macos(12.5)) static void *sck_video_capture_create(obs_data_t *set
     sc->show_hidden_windows = obs_data_get_bool(settings, "show_hidden_windows");
     sc->window = (CGWindowID) obs_data_get_int(settings, "window");
     sc->capture_type = (unsigned int) obs_data_get_int(settings, "type");
+    sc->excluded_apps = copy_excluded_apps(settings);
     sc->audio_only = false;
 
     os_sem_init(&sc->shareable_content_available, 1);
@@ -290,6 +298,7 @@ API_AVAILABLE(macos(12.5)) static void *sck_video_capture_create(obs_data_t *set
 
     sc->capture_delegate = [[ScreenCaptureDelegate alloc] init];
     sc->capture_delegate.sc = sc;
+    sc->exclusion_monitor = [[ScreenCaptureExclusionMonitor alloc] initWithCapture:sc];
 
     obs_enter_graphics();
     if (gs_get_device_type() == GS_DEVICE_OPENGL) {
@@ -421,18 +430,22 @@ API_AVAILABLE(macos(12.5)) static void sck_video_capture_update(void *data, obs_
     bool hide_obs = obs_data_get_bool(settings, "hide_obs");
     bool show_empty_names = obs_data_get_bool(settings, "show_empty_names");
     bool show_hidden_windows = obs_data_get_bool(settings, "show_hidden_windows");
+    NSArray<NSString *> *excluded_apps = copy_excluded_apps(settings);
 
     if (capture_type == sc->capture_type) {
         switch (sc->capture_type) {
             case ScreenCaptureDisplayStream: {
-                if (sc->display == display && sc->hide_cursor != show_cursor && sc->hide_obs == hide_obs) {
+                if (sc->display == display && sc->hide_cursor != show_cursor && sc->hide_obs == hide_obs &&
+                    [excluded_apps isEqualToArray:sc->excluded_apps]) {
                     [application_id release];
+                    [excluded_apps release];
                     return;
                 }
             } break;
             case ScreenCaptureWindowStream: {
                 if (old_window_id == sc->window && sc->hide_cursor != show_cursor) {
                     [application_id release];
+                    [excluded_apps release];
                     return;
                 }
             } break;
@@ -440,6 +453,7 @@ API_AVAILABLE(macos(12.5)) static void sck_video_capture_update(void *data, obs_
                 if (sc->display == display && [application_id isEqualToString:sc->application_id] &&
                     sc->hide_cursor != show_cursor) {
                     [application_id release];
+                    [excluded_apps release];
                     return;
                 }
             } break;
@@ -449,12 +463,16 @@ API_AVAILABLE(macos(12.5)) static void sck_video_capture_update(void *data, obs_
     obs_enter_graphics();
 
     destroy_screen_stream(sc);
+    [sc->exclusion_monitor lock];
     sc->capture_type = capture_type;
     sc->display = display;
     [sc->application_id release];
     sc->application_id = application_id;
+    [sc->excluded_apps release];
+    sc->excluded_apps = excluded_apps;
     sc->hide_cursor = !show_cursor;
     sc->hide_obs = hide_obs;
+    [sc->exclusion_monitor unlock];
     sc->show_empty_names = show_empty_names;
     sc->show_hidden_windows = show_hidden_windows;
     init_screen_stream(sc);
@@ -477,6 +495,7 @@ static bool content_settings_changed(void *data, obs_properties_t *props, obs_pr
     obs_property_t *empty = obs_properties_get(props, "show_empty_names");
     obs_property_t *hidden = obs_properties_get(props, "show_hidden_windows");
     obs_property_t *hide_obs = obs_properties_get(props, "hide_obs");
+    obs_property_t *excluded_apps = obs_properties_get(props, "excluded_apps");
 
     obs_property_t *capture_type_error = obs_properties_get(props, "capture_type_info");
 
@@ -489,6 +508,7 @@ static bool content_settings_changed(void *data, obs_properties_t *props, obs_pr
                 obs_property_set_visible(empty, false);
                 obs_property_set_visible(hidden, false);
                 obs_property_set_visible(hide_obs, true);
+                obs_property_set_visible(excluded_apps, true);
 
                 if (capture_type_error) {
                     obs_property_set_visible(capture_type_error, true);
@@ -502,6 +522,7 @@ static bool content_settings_changed(void *data, obs_properties_t *props, obs_pr
                 obs_property_set_visible(empty, true);
                 obs_property_set_visible(hidden, true);
                 obs_property_set_visible(hide_obs, false);
+                obs_property_set_visible(excluded_apps, false);
 
                 if (capture_type_error) {
                     obs_property_set_visible(capture_type_error, false);
@@ -515,6 +536,7 @@ static bool content_settings_changed(void *data, obs_properties_t *props, obs_pr
                 obs_property_set_visible(empty, false);
                 obs_property_set_visible(hidden, true);
                 obs_property_set_visible(hide_obs, false);
+                obs_property_set_visible(excluded_apps, false);
 
                 if (capture_type_error) {
                     obs_property_set_visible(capture_type_error, true);
@@ -585,6 +607,9 @@ API_AVAILABLE(macos(12.5)) static obs_properties_t *sck_video_capture_properties
     obs_properties_add_bool(props, "show_cursor", obs_module_text("DisplayCapture.ShowCursor"));
 
     obs_property_t *hide_obs = obs_properties_add_bool(props, "hide_obs", obs_module_text("DisplayCapture.HideOBS"));
+    obs_property_t *excluded_apps = obs_properties_add_editable_list(
+        props, "excluded_apps", obs_module_text("SCK.ExcludedApps"), OBS_EDITABLE_LIST_TYPE_STRINGS, NULL, NULL);
+    obs_property_set_long_description(excluded_apps, obs_module_text("SCK.ExcludedApps.Description"));
     obs_property_t *reactivate =
         obs_properties_add_button2(props, "reactivate_capture", obs_module_text("SCK.Restart"), reactivate_capture, sc);
     obs_property_set_enabled(reactivate, sc->capture_failed);
@@ -602,6 +627,7 @@ API_AVAILABLE(macos(12.5)) static obs_properties_t *sck_video_capture_properties
                 obs_property_set_visible(empty, false);
                 obs_property_set_visible(hidden, false);
                 obs_property_set_visible(hide_obs, true);
+                obs_property_set_visible(excluded_apps, true);
                 break;
             }
             case 1: {
@@ -611,6 +637,7 @@ API_AVAILABLE(macos(12.5)) static obs_properties_t *sck_video_capture_properties
                 obs_property_set_visible(empty, true);
                 obs_property_set_visible(hidden, true);
                 obs_property_set_visible(hide_obs, false);
+                obs_property_set_visible(excluded_apps, false);
                 break;
             }
             case 2: {
@@ -620,6 +647,7 @@ API_AVAILABLE(macos(12.5)) static obs_properties_t *sck_video_capture_properties
                 obs_property_set_visible(empty, false);
                 obs_property_set_visible(hidden, true);
                 obs_property_set_visible(hide_obs, false);
+                obs_property_set_visible(excluded_apps, false);
                 break;
             }
         }
