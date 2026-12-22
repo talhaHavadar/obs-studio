@@ -33,6 +33,8 @@ API_AVAILABLE(macos(12.5))
 
 @end
 
+@class ScreenCaptureExclusionMonitor;
+
 struct API_AVAILABLE(macos(12.5)) screen_capture {
     obs_source_t *source;
 
@@ -63,6 +65,11 @@ struct API_AVAILABLE(macos(12.5)) screen_capture {
     CGDirectDisplayID display;
     CGWindowID window;
     NSString *application_id;
+
+    NSArray<NSString *> *excluded_apps;
+    ScreenCaptureExclusionMonitor *exclusion_monitor;
+    volatile bool exclusion_pending;
+    volatile long exclusion_resume_time;
 };
 
 bool is_screen_capture_available(void);

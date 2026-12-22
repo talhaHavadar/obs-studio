@@ -13,6 +13,8 @@ target_sources(
     mac-sck-audio-capture.m
     mac-sck-common.h
     mac-sck-common.m
+    mac-sck-exclusion.h
+    mac-sck-exclusion.m
     mac-sck-video-capture.m
     mac-window-capture.m
     plugin-main.c
